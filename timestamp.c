@@ -50,7 +50,7 @@
  * The implementation MUST NOT use the user controlled stdin, stdout
  * and stderr file descriptors to determine the controlling terminal.
  * On linux the /proc/$pid/stat file MUST be used to get the terminal
- * number.
+ * number. On macOS sysctl KERN_PROC is used instead.
  *
  * There is no reliable way to determine the lifetime of a tty/pty.
  * The start time of the session leader MUST be used as part of the
@@ -62,12 +62,40 @@
 
 #include <sys/ioctl.h>
 #include <sys/stat.h>
-#include <sys/vfs.h>
 
-#if !defined(timespecisset) || \
-    !defined(timespeccmp) || \
-    !defined(timespecadd)
-#	include "sys-time.h"
+#ifdef __APPLE__
+#	include <sys/mount.h>
+#	include <sys/sysctl.h>
+#else
+#	include <sys/vfs.h>
+#endif
+
+#ifdef __APPLE__
+/* macOS <sys/time.h> guards these behind __DARWIN_C_LEVEL; define directly */
+#include <sys/time.h>
+#undef timespecisset
+#define timespecisset(tsp) ((tsp)->tv_sec || (tsp)->tv_nsec)
+#undef timespeccmp
+#define timespeccmp(tsp, usp, cmp) \
+	(((tsp)->tv_sec == (usp)->tv_sec) ? \
+	    ((tsp)->tv_nsec cmp (usp)->tv_nsec) : \
+	    ((tsp)->tv_sec cmp (usp)->tv_sec))
+#undef timespecadd
+#define timespecadd(tsp, usp, vsp) \
+	do { \
+		(vsp)->tv_sec = (tsp)->tv_sec + (usp)->tv_sec; \
+		(vsp)->tv_nsec = (tsp)->tv_nsec + (usp)->tv_nsec; \
+		if ((vsp)->tv_nsec >= 1000000000L) { \
+			(vsp)->tv_sec++; \
+			(vsp)->tv_nsec -= 1000000000L; \
+		} \
+	} while (0)
+#else
+#	if !defined(timespecisset) || \
+	    !defined(timespeccmp) || \
+	    !defined(timespecadd)
+#		include "sys-time.h"
+#	endif
 #endif
 
 #include <ctype.h>
@@ -86,7 +114,11 @@
 #include "doas.h"
 
 #ifndef TIMESTAMP_DIR
-#	define TIMESTAMP_DIR "/run/doas"
+#	ifdef __APPLE__
+#		define TIMESTAMP_DIR "/var/run/doas"
+#	else
+#		define TIMESTAMP_DIR "/run/doas"
+#	endif
 #endif
 
 #if defined(TIMESTAMP_TMPFS) && defined(__linux__)
@@ -95,7 +127,38 @@
 #	endif
 #endif
 
-#ifdef __linux__
+/* macOS does not have CLOCK_BOOTTIME; use CLOCK_MONOTONIC_RAW which
+ * is not settable and survives sleep on Apple Silicon Macs. */
+#ifdef __APPLE__
+#	ifndef CLOCK_BOOTTIME
+#		define CLOCK_BOOTTIME CLOCK_MONOTONIC_RAW
+#	endif
+#endif
+
+/* macOS uses st_atimespec/st_mtimespec instead of st_atim/st_mtim */
+#ifdef __APPLE__
+#	define st_atim st_atimespec
+#	define st_mtim st_mtimespec
+#endif
+
+#ifdef __APPLE__
+static int
+proc_info(pid_t pid, int *ttynr, unsigned long long *starttime)
+{
+	struct kinfo_proc kp;
+	size_t len = sizeof(kp);
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+
+	if (sysctl(mib, 4, &kp, &len, NULL, 0) == -1)
+		return -1;
+	if (len == 0)
+		return -1;
+
+	*ttynr = kp.kp_eproc.e_tdev;
+	*starttime = (unsigned long long)kp.kp_proc.p_starttime.tv_sec;
+	return 0;
+}
+#elif defined(__linux__)
 /* Use tty_nr from /proc/self/stat instead of using
  * ttyname(3), stdin, stdout and stderr are user
  * controllable and would allow to reuse timestamps
@@ -289,7 +352,9 @@ timestamp_open(int *valid, int secs)
 		fd = open(tmp, O_RDONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0000);
 		if (fd == -1)
 			return -1;
-		if (futimens(fd, ts) == -1 || rename(tmp, path) == -1) {
+		/* BSD inherits gid from parent dir; force to user's real gid */
+		if (fchown(fd, 0, getgid()) == -1 ||
+		    futimens(fd, ts) == -1 || rename(tmp, path) == -1) {
 			serrno = errno;
 			close(fd);
 			unlink(tmp);
